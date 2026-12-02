@@ -117,6 +117,16 @@ impl Maildir {
         &self,
         cache: &mut HashMap<String, MessageMeta>,
     ) -> Result<(Vec<String>, Vec<String>), String> {
+        // maildir's iterators hide directory-open errors as empty directories,
+        // so check both directories before treating missing messages as deletions.
+        // A race remains: a directory can become unavailable after this check but
+        // before the crate opens it again, and still be mistaken for an empty one.
+        for directory in ["new", "cur"] {
+            let path = self.maildir.path().join(directory);
+            std::fs::read_dir(&path)
+                .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+        }
+
         let mut new = Vec::new();
         let mut changed = Vec::new();
         for mailentry_res in self.maildir.list_new().chain(self.maildir.list_cur()) {
@@ -175,5 +185,61 @@ impl Maildir {
         } else {
             Err(format!("Not found: {}", id))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn get_updates_requires_both_directories() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "runt-maildir-test-{}-{}",
+            std::process::id(),
+            nonce
+        ));
+        let mut maildir = Maildir::new(root.to_str().unwrap(), "test", "INBOX").unwrap();
+        let new_id = maildir.save_message(b"body", "").unwrap();
+        let cur_id = maildir.save_message(b"body", "S").unwrap();
+        let cached = || {
+            HashMap::from([
+                (
+                    new_id.clone(),
+                    MessageMeta::from_fields(1, 4, 0, "".into(), new_id.clone()),
+                ),
+                (
+                    cur_id.clone(),
+                    MessageMeta::from_fields(2, 4, 0, "S".into(), cur_id.clone()),
+                ),
+            ])
+        };
+
+        let mut cache = cached();
+        let (new, changed) = maildir.get_updates(&mut cache).unwrap();
+        assert!(new.is_empty() && changed.is_empty() && cache.is_empty());
+
+        for directory in ["new", "cur"] {
+            let path = maildir.path().join(directory);
+            let saved = maildir.path().join(format!("{}.saved", directory));
+            fs::rename(&path, &saved).unwrap();
+            let result = maildir.get_updates(&mut cached());
+            fs::rename(&saved, &path).unwrap();
+            assert!(result.is_err(), "missing {} must abort the scan", directory);
+        }
+
+        // Actual message deletions must still be detected after a complete scan.
+        maildir.delete_message(&new_id).unwrap();
+        let mut cache = cached();
+        let (new, changed) = maildir.get_updates(&mut cache).unwrap();
+        assert!(new.is_empty() && changed.is_empty());
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&new_id));
+        fs::remove_dir_all(root).unwrap();
     }
 }
