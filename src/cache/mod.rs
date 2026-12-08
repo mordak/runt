@@ -51,6 +51,14 @@ pub struct Cache {
 }
 
 impl Cache {
+    #[cfg(test)]
+    pub(crate) fn for_test(path: &std::path::Path) -> Cache {
+        Cache {
+            db: Db::from_file(&path.join("db.sqlite")).unwrap(),
+            state: StateFile::new(&path.join("state")).unwrap(),
+        }
+    }
+
     pub fn new(account: &str, mailbox: &str) -> Result<Cache, String> {
         let db = Db::from_file(&self::db_path(account, mailbox))?;
         let state = StateFile::new(&self::statefile(account, mailbox))?;
@@ -113,14 +121,14 @@ impl Cache {
         self.db.get_id(id)
     }
 
-    // FIXME: Clean up the expect() in here to just return Err
-    pub fn add(&mut self, id: &str, fetch: &Fetch) -> Result<MessageMeta, String> {
-        let uid = fetch.uid.expect("No UID in FETCH response");
-        let size = fetch.size.expect("No SIZE in FETCH response");
+    /// Insert message metadata without advancing the sync checkpoint.
+    pub fn add(&self, id: &str, fetch: &Fetch) -> Result<MessageMeta, String> {
+        let uid = fetch.uid.ok_or("No UID in FETCH response")?;
+        let size = fetch.size.ok_or("No SIZE in FETCH response")?;
         let flags = fetch.flags();
         let internal_date = fetch
             .internal_date()
-            .expect("No INTERNALDATE in FETCH response");
+            .ok_or("No INTERNALDATE in FETCH response")?;
 
         let meta = MessageMeta::new(
             id,
@@ -130,14 +138,16 @@ impl Cache {
             internal_date.timestamp_millis(),
         );
 
-        self.db.add(&meta).and_then(|_| {
-            // We only remember the last seen uid after we have saved it
-            if uid > self.state.last_seen_uid() {
-                self.state.set_last_seen_uid(uid).map(|_| meta)
-            } else {
-                Ok(meta)
-            }
-        })
+        self.db.add(&meta).map(|_| meta)
+    }
+
+    /// Advance the checkpoint only after the message and its mapping are saved.
+    pub fn update_last_seen_uid(&mut self, uid: u32) -> Result<(), String> {
+        if uid > self.state.last_seen_uid() {
+            self.state.set_last_seen_uid(uid)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn update(&mut self, uidres: &UidResult) -> Result<MessageMeta, String> {

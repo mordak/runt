@@ -184,17 +184,32 @@ impl SyncDir {
 
     /// Save the given message in the Maildir.
     ///
-    /// Updates the cache db on success. On failure, then we will
-    /// refetch on the next loop.
+    /// Remove the new local file if its cache insert fails, so a retry does not
+    /// mistake it for locally created mail. A crash before cleanup can still
+    /// leave an untracked file; that requires durable recovery bookkeeping.
     fn save_message_in_maildir(&mut self, fetch: &Fetch) -> Result<MessageMeta, String> {
-        fetch
+        let body = fetch
             .body()
-            .ok_or_else(|| "No BODY in FETCH result".to_string())
-            .and_then(|body| {
-                self.maildir
-                    .save_message(body, &maildir_flags_from_imap(fetch.flags()))
-            })
-            .and_then(|id| self.cache.add(&id, fetch))
+            .ok_or_else(|| "No BODY in FETCH result".to_string())?;
+        let id = self
+            .maildir
+            .save_message(body, &maildir_flags_from_imap(fetch.flags()))?;
+        let meta = match self.cache.add(&id, fetch) {
+            Ok(meta) => meta,
+            Err(error) => {
+                self.maildir.delete_message(&id).map_err(|cleanup| {
+                    format!(
+                        "{}; failed to remove uncached message {}: {}",
+                        error, id, cleanup
+                    )
+                })?;
+                return Err(error);
+            }
+        };
+
+        // A checkpoint failure must not remove a file whose mapping committed.
+        self.cache.update_last_seen_uid(meta.uid())?;
+        Ok(meta)
     }
 
     /// Delete a given UID from the Maildir and clear its entry from cache.
@@ -673,6 +688,10 @@ impl SyncDir {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "syncdir_download_tests.rs"]
+mod download_tests;
 
 #[cfg(test)]
 mod tests {
