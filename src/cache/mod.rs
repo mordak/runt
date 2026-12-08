@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::imapw::UidResult;
 use imap::types::{Fetch, Flag, Mailbox};
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::path::PathBuf;
 
 // FIXME: Move this to imapw?
@@ -48,13 +49,19 @@ fn statefile(account: &str, mailbox: &str) -> PathBuf {
 pub struct Cache {
     db: Db,
     state: StateFile,
+    _lock: File,
 }
 
 impl Cache {
     pub fn new(account: &str, mailbox: &str) -> Result<Cache, String> {
+        let lock = crate::mailbox_lock::acquire(&self::path(account, mailbox))?;
         let db = Db::from_file(&self::db_path(account, mailbox))?;
         let state = StateFile::new(&self::statefile(account, mailbox))?;
-        Ok(Cache { db, state })
+        Ok(Cache {
+            db,
+            state,
+            _lock: lock,
+        })
     }
 
     pub fn is_valid(&self, mailbox: &Mailbox) -> bool {

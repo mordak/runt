@@ -1,6 +1,7 @@
 mod cache;
 mod config;
 mod imapw;
+mod mailbox_lock;
 mod maildirw;
 mod syncdir;
 use config::Config;

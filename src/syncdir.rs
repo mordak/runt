@@ -69,7 +69,7 @@ impl SyncDir {
     /// Make a new SyncDir from the given config and mailbox name
     pub fn new(config: &Account, mailbox: String) -> Result<SyncDir, String> {
         let myconfig = config.clone();
-        let cache = Cache::new(&myconfig.account, &mailbox).unwrap();
+        let cache = Cache::new(&myconfig.account, &mailbox)?;
         let maildir = Maildir::new(&myconfig.maildir, &myconfig.account, &mailbox)?;
         let (sender, receiver) = channel();
         Ok(SyncDir {

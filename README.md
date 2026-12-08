@@ -47,6 +47,11 @@ Once the config file is set up just execute the program to synchronize the IMAP
 account to local maildir. Leave the program running and it will keep the Maildir
 and IMAP server in sync using IDLE and file system monitoring.
 
+Each mailbox's cache and Maildir are locked while runt uses them. A second runt
+instance trying to use either will exit with an error. Locks are released when
+the owning instance exits, including after a crash. Leave the `.runt.lock` files
+in place; their presence alone does not mean a mailbox is locked.
+
 # Requirements
 
 The server must support the `UIDPLUS`, `IDLE` and `ENABLE` capabilities.
