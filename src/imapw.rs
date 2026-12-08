@@ -51,6 +51,15 @@ pub struct Imap {
 }
 
 impl Imap {
+    #[cfg(test)]
+    pub(crate) fn for_test(session: Session<Connection>, mailbox: &str) -> Imap {
+        Imap {
+            session,
+            mailbox: Some(mailbox.to_string()),
+            qresync: false,
+        }
+    }
+
     pub fn new(config: &Account) -> Result<Imap, String> {
         let client = Imap::connect(config)?;
         let mut session = client

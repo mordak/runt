@@ -69,6 +69,10 @@ impl Cache {
         self.state.uid_validity() == mailbox.uid_validity.expect("No UIDVALIDITY in Mailbox")
     }
 
+    pub fn get_uid_validity(&self) -> u32 {
+        self.state.uid_validity()
+    }
+
     pub fn update_imap_state(&mut self, mailbox: &Mailbox) -> Result<(), String> {
         self.state.update_imap(
             mailbox.uid_validity.expect("No UIDVALIDITY in Mailbox"),

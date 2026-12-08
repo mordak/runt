@@ -558,11 +558,30 @@ impl SyncDir {
             let sflags = SyncFlags::from(mail_v.flags());
             let flags = sflags.as_imap_flags().unwrap_or_default();
 
-            // Push to the server first, then delete the local copy
-            imap.append(&fs::read(mail_v.path()).map_err(|e| e.to_string())?, &flags)?;
-            // These will come back to us on the idle loop,
-            // at which time they will get cache entries.
-            self.maildir.delete_message(&id)?;
+            let appended =
+                imap.append(&fs::read(mail_v.path()).map_err(|e| e.to_string())?, &flags)?;
+            if appended.uid_validity != Some(self.cache.get_uid_validity()) {
+                return Err("APPEND returned missing or mismatched UIDVALIDITY".to_string());
+            }
+            let uid = match appended.uids.as_deref() {
+                Some([imap_proto::UidSetMember::Uid(uid)]) if *uid != 0 => *uid,
+                _ => return Err("APPEND did not return a single UID".to_string()),
+            };
+
+            // Associate the server's metadata with the existing local file so
+            // it remains available and is not uploaded again on the next sync.
+            // A failure between APPEND and the cache write can still cause a
+            // duplicate upload; recovery for that window needs a durable journal.
+            let fetches = imap.fetch_uid_meta(uid)?;
+            let fetch = fetches
+                .iter()
+                .find(|fetch| {
+                    fetch.uid == Some(uid)
+                        && matches!(FetchResult::from(*fetch), FetchResult::Uid(_))
+                })
+                .ok_or_else(|| format!("No complete metadata for uploaded UID {}", uid))?;
+            let meta = self.cache.add(&id, fetch)?;
+            self.cache.update_last_seen_uid(meta.uid())?;
         }
 
         for uid in refetch {
@@ -692,6 +711,10 @@ impl SyncDir {
 #[cfg(test)]
 #[path = "syncdir_download_tests.rs"]
 mod download_tests;
+
+#[cfg(test)]
+#[path = "syncdir_upload_tests.rs"]
+mod upload_tests;
 
 #[cfg(test)]
 mod tests {
