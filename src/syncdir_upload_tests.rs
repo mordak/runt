@@ -56,6 +56,85 @@ fn upload_keeps_local_file_and_persists_uid_mapping() {
 }
 
 #[test]
+fn upload_applies_server_flags_and_moves_to_cur() {
+    for (local_flags, server_flags, expected) in [
+        ("", "", ""),
+        ("", "\\Flagged", "F"),
+        ("FS", "\\Seen", "S"),
+        ("FS", "\\Flagged", "F"),
+    ] {
+        let fixture = Fixture::new();
+        let mut worker = fixture.worker();
+        worker.cache.update_imap_state(&mailbox()).unwrap();
+        let id = worker.maildir.save_message(b"line\n", local_flags).unwrap();
+        let (mut imap, commands) = imap(&format!(
+            "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\n\
+             * 1 FETCH (UID 7 RFC822.SIZE 6 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ({server_flags}))\r\n\
+             a3 OK fetched\r\n"
+        ));
+
+        worker.sync_cache_from_maildir(&mut imap).unwrap();
+
+        let local = worker.maildir.get_id(&id).unwrap();
+        assert_eq!(
+            local.path().parent().unwrap(),
+            worker.maildir.path().join("cur")
+        );
+        assert_eq!(local.flags(), expected);
+        assert_eq!(fs::read(local.path()).unwrap(), b"line\n");
+        let meta = worker.cache.get_uid(7).unwrap();
+        assert_eq!(meta.id(), id);
+        assert_eq!(meta.flags(), expected);
+        assert_eq!(meta.size(), 6);
+        assert_no_local_changes(&worker);
+
+        drop(worker);
+        let mut worker = fixture.worker();
+        assert_no_local_changes(&worker);
+        worker.sync_cache_from_maildir(&mut imap).unwrap();
+        let commands = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
+        assert_eq!(commands.matches(" APPEND ").count(), 1);
+        assert!(!commands.contains("STORE"));
+    }
+}
+
+#[test]
+fn flag_changes_are_refetched_despite_different_message_sizes() {
+    let fixture = Fixture::new();
+    let mut worker = fixture.worker();
+    let fetches =
+        fetch("UID 7 RFC822.SIZE 6 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS (\\Seen)");
+    let meta = worker
+        .save_message_in_maildir(fetches.iter().next().unwrap())
+        .unwrap();
+
+    // Local-only flags are ignored, as is the difference between body and SIZE.
+    worker
+        .maildir
+        .set_flags_for_message(meta.id(), "PS")
+        .unwrap();
+    assert_no_local_changes(&worker);
+    worker
+        .maildir
+        .set_flags_for_message(meta.id(), "F")
+        .unwrap();
+    let (mut imap, commands) = imap(
+        "a2 OK stored\r\na3 OK stored\r\n\
+         * 1 FETCH (UID 7 RFC822.SIZE 6 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS (\\Flagged \\Seen))\r\n\
+         a4 OK fetched\r\n",
+    );
+
+    worker.sync_cache_from_maildir(&mut imap).unwrap();
+
+    assert_eq!(worker.cache.get_uid(7).unwrap().flags(), "FS");
+    assert_eq!(worker.maildir.get_id(meta.id()).unwrap().flags(), "FS");
+    assert_no_local_changes(&worker);
+    let commands = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
+    assert!(commands.contains("UID FETCH 7"));
+    assert!(!commands.contains("APPEND"));
+}
+
+#[test]
 fn upload_checkpoint_failure_preserves_mapping_and_file() {
     let fixture = Fixture::new();
     let mut worker = fixture.worker();
