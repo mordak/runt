@@ -709,6 +709,10 @@ impl SyncDir {
 }
 
 #[cfg(test)]
+#[path = "syncdir_test_support.rs"]
+mod test_support;
+
+#[cfg(test)]
 #[path = "syncdir_download_tests.rs"]
 mod download_tests;
 
