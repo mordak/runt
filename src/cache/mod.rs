@@ -125,8 +125,8 @@ impl Cache {
         self.db.get_id(id)
     }
 
-    /// Insert message metadata without advancing the sync checkpoint.
-    pub fn add(&self, id: &str, fetch: &Fetch) -> Result<MessageMeta, String> {
+    /// Insert message metadata, then best-effort advance the sync checkpoint.
+    pub fn add(&mut self, id: &str, fetch: &Fetch) -> Result<MessageMeta, String> {
         let uid = fetch.uid.ok_or("No UID in FETCH response")?;
         let size = fetch.size.ok_or("No SIZE in FETCH response")?;
         let flags = fetch.flags();
@@ -142,16 +142,15 @@ impl Cache {
             internal_date.timestamp_millis(),
         );
 
-        self.db.add(&meta).map(|_| meta)
-    }
-
-    /// Advance the checkpoint only after the message and its mapping are saved.
-    pub fn update_last_seen_uid(&mut self, uid: u32) -> Result<(), String> {
-        if uid > self.state.last_seen_uid() {
-            self.state.set_last_seen_uid(uid)
-        } else {
-            Ok(())
+        self.db.add(&meta)?;
+        // The mapping has committed. Reporting a checkpoint failure as an insert
+        // failure would make callers delete a file that is already in the cache.
+        if uid > self.state.last_seen_uid()
+            && let Err(error) = self.state.set_last_seen_uid(uid)
+        {
+            eprintln!("Could not save last_seen_uid {}: {}", uid, error);
         }
+        Ok(meta)
     }
 
     pub fn update(&mut self, uidres: &UidResult) -> Result<MessageMeta, String> {

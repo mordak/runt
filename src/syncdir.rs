@@ -207,8 +207,6 @@ impl SyncDir {
             }
         };
 
-        // A checkpoint failure must not remove a file whose mapping committed.
-        self.cache.update_last_seen_uid(meta.uid())?;
         Ok(meta)
     }
 
@@ -580,8 +578,7 @@ impl SyncDir {
                         && matches!(FetchResult::from(*fetch), FetchResult::Uid(_))
                 })
                 .ok_or_else(|| format!("No complete metadata for uploaded UID {}", uid))?;
-            let meta = self.cache.add(&id, fetch)?;
-            self.cache.update_last_seen_uid(meta.uid())?;
+            self.cache.add(&id, fetch)?;
         }
 
         for uid in refetch {

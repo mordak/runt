@@ -63,17 +63,24 @@ fn checkpoint_failure_preserves_committed_mapping_and_file() {
     fs::create_dir(fixture.0.join("state")).unwrap();
     let fetches = fetch("UID 7 RFC822.SIZE 4 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ()");
 
-    assert!(
-        worker
-            .save_message_in_maildir(fetches.iter().next().unwrap())
-            .is_err()
-    );
+    worker
+        .save_message_in_maildir(fetches.iter().next().unwrap())
+        .unwrap();
 
     let meta = worker.cache.get_uid(7).unwrap();
     assert_eq!(
         fs::read(worker.maildir.get_id(meta.id()).unwrap().path()).unwrap(),
         b"body"
     );
+    assert_no_local_changes(&worker);
+
+    // A restart with the older checkpoint must still find the committed mapping.
+    drop(worker);
+    fs::remove_dir(fixture.0.join("state")).unwrap();
+    fs::rename(fixture.0.join("state.saved"), fixture.0.join("state")).unwrap();
+    let worker = fixture.worker();
+    assert_eq!(worker.cache.get_last_seen_uid(), 0);
+    assert_eq!(worker.cache.get_uid(7).unwrap().id(), meta.id());
     assert_no_local_changes(&worker);
 }
 

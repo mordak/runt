@@ -56,6 +56,40 @@ fn upload_keeps_local_file_and_persists_uid_mapping() {
 }
 
 #[test]
+fn upload_checkpoint_failure_preserves_mapping_and_file() {
+    let fixture = Fixture::new();
+    let mut worker = fixture.worker();
+    worker.cache.update_imap_state(&mailbox()).unwrap();
+    let id = worker.maildir.save_message(b"body", "").unwrap();
+    fs::rename(fixture.0.join("state"), fixture.0.join("state.saved")).unwrap();
+    fs::create_dir(fixture.0.join("state")).unwrap();
+    let (mut imap, commands) = imap(
+        "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\n\
+         * 1 FETCH (UID 7 RFC822.SIZE 4 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ())\r\n\
+         a3 OK fetched\r\n",
+    );
+
+    // The final maildir timestamp write still fails, but that must not undo the
+    // upload or treat the successful cache insert as a reason to delete the file.
+    assert!(worker.sync_cache_from_maildir(&mut imap).is_err());
+    assert_eq!(worker.cache.get_uid(7).unwrap().id(), id);
+    assert_no_local_changes(&worker);
+
+    drop(worker);
+    fs::remove_dir(fixture.0.join("state")).unwrap();
+    fs::rename(fixture.0.join("state.saved"), fixture.0.join("state")).unwrap();
+    let mut worker = fixture.worker();
+    assert_eq!(worker.cache.get_last_seen_uid(), 0);
+    worker.sync_cache_from_maildir(&mut imap).unwrap();
+    assert_eq!(
+        fs::read(worker.maildir.get_id(&id).unwrap().path()).unwrap(),
+        b"body"
+    );
+    let commands = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
+    assert_eq!(commands.matches(" APPEND ").count(), 1);
+}
+
+#[test]
 fn upload_preserves_local_file_on_error() {
     for (response, expected_error) in [
         ("+ ready\r\na2 NO quota exceeded\r\n", "quota exceeded"),
