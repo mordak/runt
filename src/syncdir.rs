@@ -184,17 +184,30 @@ impl SyncDir {
 
     /// Save the given message in the Maildir.
     ///
-    /// Updates the cache db on success. On failure, then we will
-    /// refetch on the next loop.
+    /// Remove the new local file if its cache insert fails, so a retry does not
+    /// mistake it for locally created mail. A crash before cleanup can still
+    /// leave an untracked file; that requires durable recovery bookkeeping.
     fn save_message_in_maildir(&mut self, fetch: &Fetch) -> Result<MessageMeta, String> {
-        fetch
+        let body = fetch
             .body()
-            .ok_or_else(|| "No BODY in FETCH result".to_string())
-            .and_then(|body| {
-                self.maildir
-                    .save_message(body, &maildir_flags_from_imap(fetch.flags()))
-            })
-            .and_then(|id| self.cache.add(&id, fetch))
+            .ok_or_else(|| "No BODY in FETCH result".to_string())?;
+        let id = self
+            .maildir
+            .save_message(body, &maildir_flags_from_imap(fetch.flags()))?;
+        let meta = match self.cache.add(&id, fetch) {
+            Ok(meta) => meta,
+            Err(error) => {
+                self.maildir.delete_message(&id).map_err(|cleanup| {
+                    format!(
+                        "{}; failed to remove uncached message {}: {}",
+                        error, id, cleanup
+                    )
+                })?;
+                return Err(error);
+            }
+        };
+
+        Ok(meta)
     }
 
     /// Delete a given UID from the Maildir and clear its entry from cache.
@@ -512,28 +525,6 @@ impl SyncDir {
                 imap.remove_flags_for_uid(cache_v.uid(), &flags)?;
                 refetch.insert(cache_v.uid());
             }
-
-            // If we need to push a new body.
-            if cache_v.size() as u64 != mail_v.size() {
-                // Sometimes we see the SIZE field in a fetch response to be
-                // different from the BODY length.
-                // When this happens, we end up constantly replacing the
-                // message on server because it looks like it has changed.
-                // Since IMAP requires messages to be immutable, and Maildir
-                // mail clients typically treat the messages as immutable also
-                // we choose here to ignore when the on disk size and the cache
-                // size from the fatch response are different, in order to avoid
-                // looping files over and over again.
-                /*
-                imap.replace_uid(
-                    cache_v.uid(),
-                    &fs::read(mail_v.path()).map_err(|e| e.to_string())?,
-                )?;
-                self.maildir.delete_message(&id)?;
-                self.cache.delete_uid(cache_v.uid())?;
-                */
-                refetch.remove(&cache_v.uid());
-            }
         }
 
         // new contains maildir entries that are on the file system
@@ -543,11 +534,47 @@ impl SyncDir {
             let sflags = SyncFlags::from(mail_v.flags());
             let flags = sflags.as_imap_flags().unwrap_or_default();
 
-            // Push to the server first, then delete the local copy
-            imap.append(&fs::read(mail_v.path()).map_err(|e| e.to_string())?, &flags)?;
-            // These will come back to us on the idle loop,
-            // at which time they will get cache entries.
-            self.maildir.delete_message(&id)?;
+            let appended =
+                imap.append(&fs::read(mail_v.path()).map_err(|e| e.to_string())?, &flags)?;
+            // APPEND succeeded. If we cannot associate the local file with its
+            // server UID, remove it and let the next sync download the server copy.
+            // A crash before caching or cleanup can still cause a duplicate upload.
+            let cached = (|| {
+                if appended.uid_validity != Some(self.cache.get_uid_validity()) {
+                    return Err("APPEND returned missing or mismatched UIDVALIDITY".to_string());
+                }
+                let uid = match appended.uids.as_deref() {
+                    Some([imap_proto::UidSetMember::Uid(uid)]) if *uid != 0 => *uid,
+                    _ => return Err("APPEND did not return a single UID".to_string()),
+                };
+
+                let fetches = imap.fetch_uid_meta(uid)?;
+                let fetch = fetches
+                    .iter()
+                    .find(|fetch| {
+                        fetch.uid == Some(uid)
+                            && matches!(FetchResult::from(*fetch), FetchResult::Uid(_))
+                    })
+                    .ok_or_else(|| format!("No complete metadata for uploaded UID {}", uid))?;
+                // Apply the server's flags before committing the mapping so a
+                // local update failure can still use the download fallback.
+                let flags = maildir_flags_from_imap(fetch.flags());
+                if self.maildir.message_is_in_new(&id)? {
+                    self.maildir.move_message_to_cur(&id, &flags)?;
+                } else {
+                    self.maildir.set_flags_for_message(&id, &flags)?;
+                }
+                self.cache.add(&id, fetch).map(|_| ())
+            })();
+            if let Err(error) = cached {
+                self.elog(&format!("Cannot cache uploaded message {}: {}", id, error));
+                self.maildir.delete_message(&id).map_err(|cleanup| {
+                    format!(
+                        "{}; failed to remove uploaded message {}: {}",
+                        error, id, cleanup
+                    )
+                })?;
+            }
         }
 
         for uid in refetch {
@@ -673,6 +700,18 @@ impl SyncDir {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "syncdir_test_support.rs"]
+mod test_support;
+
+#[cfg(test)]
+#[path = "syncdir_download_tests.rs"]
+mod download_tests;
+
+#[cfg(test)]
+#[path = "syncdir_upload_tests.rs"]
+mod upload_tests;
 
 #[cfg(test)]
 mod tests {

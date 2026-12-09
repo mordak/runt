@@ -1,4 +1,4 @@
-use crate::cache::MessageMeta;
+use crate::cache::{MessageMeta, SyncFlags};
 use maildir::MailEntry;
 use maildir::Maildir as SubMaildir;
 use std::collections::HashMap;
@@ -16,7 +16,6 @@ pub struct Maildir {
 pub struct IdResult {
     //id: String,
     flags: String,
-    size: u64,
     //modified_millis: u128,
     path: PathBuf,
 }
@@ -30,9 +29,6 @@ impl IdResult {
     pub fn flags(&self) -> &str {
         &self.flags
     }
-    pub fn size(&self) -> u64 {
-        self.size
-    }
     /*
     pub fn modified_millis(&self) -> u128 {
         self.modified_millis
@@ -45,22 +41,10 @@ impl IdResult {
 
 /// Determine if the given cache db entry for the message and the maildir
 /// entry for the message are equivalent.
-fn meta_equal(maildir_meta: &MailEntry, cache_meta: &MessageMeta) -> Result<bool, String> {
-    if let Ok(fs_metadata) = maildir_meta.path().metadata() {
-        if fs_metadata.len() != cache_meta.size() as u64 {
-            return Ok(false);
-        }
-    } else {
-        return Err(format!(
-            "Could not get filesystem meta for {}",
-            maildir_meta.id()
-        ));
-    }
-
-    if maildir_meta.flags() != cache_meta.flags() {
-        return Ok(false);
-    }
-    Ok(true)
+fn meta_equal(maildir_meta: &MailEntry, cache_meta: &MessageMeta) -> bool {
+    // Messages are immutable, but server line-ending normalization can change
+    // their size. Compare only the flags that runt synchronizes with IMAP.
+    SyncFlags::from(maildir_meta.flags()).to_string() == cache_meta.flags()
 }
 
 impl Maildir {
@@ -140,7 +124,7 @@ impl Maildir {
 
             if let Some(cache_meta) = cache.get(mailentry.id()) {
                 // If the meta is different then add it to the changed list
-                if !meta_equal(&mailentry, cache_meta)? {
+                if !meta_equal(&mailentry, cache_meta) {
                     changed.push(mailentry.id().to_string());
                 }
 
@@ -169,22 +153,9 @@ impl Maildir {
     /// Fetch the Maildir meta for the given message ID.
     pub fn get_id(&self, id: &str) -> Result<IdResult, String> {
         if let Some(entry) = self.maildir.find(id) {
-            let meta = entry.path().metadata().map_err(|e| e.to_string())?;
-
-            let size = meta.len();
-            /*
-            let modified_millis = meta
-                .modified()
-                .map_err(|e| e.to_string())?
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_millis();
-            */
-
             Ok(IdResult {
                 //id: entry.id().to_string(),
                 flags: entry.flags().to_string(),
-                size,
                 //modified_millis,
                 path: entry.path().clone(),
             })
