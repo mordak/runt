@@ -2,12 +2,14 @@ use crate::cache::MessageMeta;
 use maildir::MailEntry;
 use maildir::Maildir as SubMaildir;
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::PathBuf;
 //use std::time::SystemTime;
 
 /// A wrapper around a maildir implementation
 pub struct Maildir {
     maildir: SubMaildir,
+    _lock: File,
 }
 
 /// A struct representing a mail message in the Maildir.
@@ -71,7 +73,11 @@ impl Maildir {
         maildir
             .create_dirs()
             .map_err(|e| format!("Could not create maildir structure: {}", e))?;
-        Ok(Maildir { maildir })
+        let lock = crate::mailbox_lock::acquire(maildir.path())?;
+        Ok(Maildir {
+            maildir,
+            _lock: lock,
+        })
     }
 
     /// Get the path to the Maildir
