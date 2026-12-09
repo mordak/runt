@@ -558,27 +558,37 @@ impl SyncDir {
 
             let appended =
                 imap.append(&fs::read(mail_v.path()).map_err(|e| e.to_string())?, &flags)?;
-            if appended.uid_validity != Some(self.cache.get_uid_validity()) {
-                return Err("APPEND returned missing or mismatched UIDVALIDITY".to_string());
-            }
-            let uid = match appended.uids.as_deref() {
-                Some([imap_proto::UidSetMember::Uid(uid)]) if *uid != 0 => *uid,
-                _ => return Err("APPEND did not return a single UID".to_string()),
-            };
+            // APPEND succeeded. If we cannot associate the local file with its
+            // server UID, remove it and let the next sync download the server copy.
+            // A crash before caching or cleanup can still cause a duplicate upload.
+            let cached = (|| {
+                if appended.uid_validity != Some(self.cache.get_uid_validity()) {
+                    return Err("APPEND returned missing or mismatched UIDVALIDITY".to_string());
+                }
+                let uid = match appended.uids.as_deref() {
+                    Some([imap_proto::UidSetMember::Uid(uid)]) if *uid != 0 => *uid,
+                    _ => return Err("APPEND did not return a single UID".to_string()),
+                };
 
-            // Associate the server's metadata with the existing local file so
-            // it remains available and is not uploaded again on the next sync.
-            // A failure between APPEND and the cache write can still cause a
-            // duplicate upload; recovery for that window needs a durable journal.
-            let fetches = imap.fetch_uid_meta(uid)?;
-            let fetch = fetches
-                .iter()
-                .find(|fetch| {
-                    fetch.uid == Some(uid)
-                        && matches!(FetchResult::from(*fetch), FetchResult::Uid(_))
-                })
-                .ok_or_else(|| format!("No complete metadata for uploaded UID {}", uid))?;
-            self.cache.add(&id, fetch)?;
+                let fetches = imap.fetch_uid_meta(uid)?;
+                let fetch = fetches
+                    .iter()
+                    .find(|fetch| {
+                        fetch.uid == Some(uid)
+                            && matches!(FetchResult::from(*fetch), FetchResult::Uid(_))
+                    })
+                    .ok_or_else(|| format!("No complete metadata for uploaded UID {}", uid))?;
+                self.cache.add(&id, fetch).map(|_| ())
+            })();
+            if let Err(error) = cached {
+                self.elog(&format!("Cannot cache uploaded message {}: {}", id, error));
+                self.maildir.delete_message(&id).map_err(|cleanup| {
+                    format!(
+                        "{}; failed to remove uploaded message {}: {}",
+                        error, id, cleanup
+                    )
+                })?;
+            }
         }
 
         for uid in refetch {
