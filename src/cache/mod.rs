@@ -58,6 +58,7 @@ impl Cache {
         Cache {
             db: Db::from_file(&path.join("db.sqlite")).unwrap(),
             state: StateFile::new(&path.join("state")).unwrap(),
+            _lock: crate::mailbox_lock::acquire(path).unwrap(),
         }
     }
 
