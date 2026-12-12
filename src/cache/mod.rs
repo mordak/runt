@@ -53,6 +53,14 @@ pub struct Cache {
 }
 
 impl Cache {
+    #[cfg(test)]
+    pub(crate) fn for_test(path: &std::path::Path) -> Cache {
+        Cache {
+            db: Db::from_file(&path.join("db.sqlite")).unwrap(),
+            state: StateFile::new(&path.join("state")).unwrap(),
+        }
+    }
+
     pub fn new(account: &str, mailbox: &str) -> Result<Cache, String> {
         let lock = crate::mailbox_lock::acquire(&self::path(account, mailbox))?;
         let db = Db::from_file(&self::db_path(account, mailbox))?;
@@ -66,6 +74,10 @@ impl Cache {
 
     pub fn is_valid(&self, mailbox: &Mailbox) -> bool {
         self.state.uid_validity() == mailbox.uid_validity.expect("No UIDVALIDITY in Mailbox")
+    }
+
+    pub fn get_uid_validity(&self) -> u32 {
+        self.state.uid_validity()
     }
 
     pub fn update_imap_state(&mut self, mailbox: &Mailbox) -> Result<(), String> {
@@ -120,14 +132,14 @@ impl Cache {
         self.db.get_id(id)
     }
 
-    // FIXME: Clean up the expect() in here to just return Err
+    /// Insert message metadata, then best-effort advance the sync checkpoint.
     pub fn add(&mut self, id: &str, fetch: &Fetch) -> Result<MessageMeta, String> {
-        let uid = fetch.uid.expect("No UID in FETCH response");
-        let size = fetch.size.expect("No SIZE in FETCH response");
+        let uid = fetch.uid.ok_or("No UID in FETCH response")?;
+        let size = fetch.size.ok_or("No SIZE in FETCH response")?;
         let flags = fetch.flags();
         let internal_date = fetch
             .internal_date()
-            .expect("No INTERNALDATE in FETCH response");
+            .ok_or("No INTERNALDATE in FETCH response")?;
 
         let meta = MessageMeta::new(
             id,
@@ -137,14 +149,15 @@ impl Cache {
             internal_date.timestamp_millis(),
         );
 
-        self.db.add(&meta).and_then(|_| {
-            // We only remember the last seen uid after we have saved it
-            if uid > self.state.last_seen_uid() {
-                self.state.set_last_seen_uid(uid).map(|_| meta)
-            } else {
-                Ok(meta)
-            }
-        })
+        self.db.add(&meta)?;
+        // The mapping has committed. Reporting a checkpoint failure as an insert
+        // failure would make callers delete a file that is already in the cache.
+        if uid > self.state.last_seen_uid()
+            && let Err(error) = self.state.set_last_seen_uid(uid)
+        {
+            eprintln!("Could not save last_seen_uid {}: {}", uid, error);
+        }
+        Ok(meta)
     }
 
     pub fn update(&mut self, uidres: &UidResult) -> Result<MessageMeta, String> {
