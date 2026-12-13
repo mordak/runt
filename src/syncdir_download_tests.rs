@@ -59,6 +59,8 @@ fn duplicate_uid_insert_preserves_original_download() {
 fn checkpoint_failure_preserves_committed_mapping_and_file() {
     let fixture = Fixture::new();
     let mut worker = fixture.worker();
+    // Save a valid UIDVALIDITY so the post-restart slow sync keeps the cache.
+    worker.cache.update_imap_state(&mailbox()).unwrap();
     fs::rename(fixture.0.join("state"), fixture.0.join("state.saved")).unwrap();
     fs::create_dir(fixture.0.join("state")).unwrap();
     let fetches = fetch("UID 7 RFC822.SIZE 4 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ()");
@@ -78,9 +80,29 @@ fn checkpoint_failure_preserves_committed_mapping_and_file() {
     drop(worker);
     fs::remove_dir(fixture.0.join("state")).unwrap();
     fs::rename(fixture.0.join("state.saved"), fixture.0.join("state")).unwrap();
-    let worker = fixture.worker();
+    let mut worker = fixture.worker();
     assert_eq!(worker.cache.get_last_seen_uid(), 0);
     assert_eq!(worker.cache.get_uid(7).unwrap().id(), meta.id());
+    assert_no_local_changes(&worker);
+
+    // The stale checkpoint makes the next slow sync see UID 7 again, but it
+    // must take the update path rather than downloading a second copy.
+    let (mut imap, commands) = imap(
+        "* 1 FETCH (UID 7 RFC822.SIZE 4 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ())\r\n\
+         a2 OK fetched\r\n\
+         * 1 FETCH (UID 7 RFC822.SIZE 4 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ())\r\n\
+         a3 OK fetched\r\n",
+    );
+    worker
+        .slow_sync_cache_from_imap(&mut imap, &mailbox())
+        .unwrap();
+    let commands = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
+    assert!(!commands.contains("BODY.PEEK"), "{commands}");
+    assert_eq!(worker.cache.get_uid(7).unwrap().id(), meta.id());
+    assert_eq!(
+        fs::read(worker.maildir.get_id(meta.id()).unwrap().path()).unwrap(),
+        b"body"
+    );
     assert_no_local_changes(&worker);
 }
 

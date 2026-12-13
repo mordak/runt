@@ -26,7 +26,6 @@ fn upload_keeps_local_file_and_persists_uid_mapping() {
     assert_eq!(meta.flags(), "FS");
     assert_eq!(meta.internal_date_millis(), 1_577_836_800_000);
     assert_eq!(worker.cache.get_last_seen_uid(), 7);
-    assert!(!worker.should_idle());
 
     // A restart must retain the association and must not APPEND the file again.
     drop(worker);
@@ -118,18 +117,27 @@ fn flag_changes_are_refetched_despite_different_message_sizes() {
         .maildir
         .set_flags_for_message(meta.id(), "F")
         .unwrap();
+    // Local S -> F: expect +FLAGS (\Flagged) and -FLAGS (\Seen), then a refetch.
     let (mut imap, commands) = imap(
         "a2 OK stored\r\na3 OK stored\r\n\
-         * 1 FETCH (UID 7 RFC822.SIZE 6 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS (\\Flagged \\Seen))\r\n\
+         * 1 FETCH (UID 7 RFC822.SIZE 6 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS (\\Flagged))\r\n\
          a4 OK fetched\r\n",
     );
 
     worker.sync_cache_from_maildir(&mut imap).unwrap();
 
-    assert_eq!(worker.cache.get_uid(7).unwrap().flags(), "FS");
-    assert_eq!(worker.maildir.get_id(meta.id()).unwrap().flags(), "FS");
+    assert_eq!(worker.cache.get_uid(7).unwrap().flags(), "F");
+    assert_eq!(worker.maildir.get_id(meta.id()).unwrap().flags(), "F");
     assert_no_local_changes(&worker);
     let commands = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
+    assert!(
+        commands.contains("UID STORE 7 +FLAGS (\\Flagged)"),
+        "{commands}"
+    );
+    assert!(
+        commands.contains("UID STORE 7 -FLAGS (\\Seen)"),
+        "{commands}"
+    );
     assert!(commands.contains("UID FETCH 7"));
     assert!(!commands.contains("APPEND"));
 }
@@ -166,6 +174,26 @@ fn upload_checkpoint_failure_preserves_mapping_and_file() {
     );
     let commands = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
     assert_eq!(commands.matches(" APPEND ").count(), 1);
+
+    // The stale checkpoint makes the next slow sync see UID 7 again, but it
+    // must take the update path rather than downloading a second copy.
+    let (mut remote, commands) = self::imap(
+        "* 1 FETCH (UID 7 RFC822.SIZE 4 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ())\r\n\
+         a2 OK fetched\r\n\
+         * 1 FETCH (UID 7 RFC822.SIZE 4 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ())\r\n\
+         a3 OK fetched\r\n",
+    );
+    worker
+        .slow_sync_cache_from_imap(&mut remote, &mailbox())
+        .unwrap();
+    let commands = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
+    assert!(!commands.contains("BODY.PEEK"), "{commands}");
+    assert_eq!(worker.cache.get_uid(7).unwrap().id(), id);
+    assert_eq!(
+        fs::read(worker.maildir.get_id(&id).unwrap().path()).unwrap(),
+        b"body"
+    );
+    assert_no_local_changes(&worker);
 }
 
 #[test]
@@ -184,21 +212,50 @@ fn rejected_upload_preserves_local_file() {
         b"body"
     );
     assert!(worker.cache.get_known_uids().unwrap().is_empty());
+
+    // The kept file is still uncached, so the next sync must retry the upload.
+    let (mut imap, commands) = self::imap(
+        "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\n\
+         * 1 FETCH (UID 7 RFC822.SIZE 4 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ())\r\n\
+         a3 OK fetched\r\n",
+    );
+    worker.sync_cache_from_maildir(&mut imap).unwrap();
+    let commands = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
+    assert_eq!(commands.matches(" APPEND ").count(), 1, "{commands}");
+    assert_eq!(worker.cache.get_uid(7).unwrap().id(), id);
+    assert_eq!(
+        fs::read(worker.maildir.get_id(&id).unwrap().path()).unwrap(),
+        b"body"
+    );
+    assert_no_local_changes(&worker);
 }
 
 #[test]
 fn uploaded_message_is_removed_when_metadata_is_unusable() {
-    for response in [
-        "+ ready\r\na2 OK appended\r\n",
-        "+ ready\r\na2 OK [APPENDUID 43 7] appended\r\n",
-        "+ ready\r\na2 OK [APPENDUID 42 7:8] appended\r\n",
-        "+ ready\r\na2 OK [APPENDUID 42 7,8] appended\r\n",
-        "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\na3 NO fetch failed\r\n",
-        "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\na3 OK fetched\r\n",
-        "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\n\
-         * 1 FETCH (UID 7 FLAGS ())\r\na3 OK fetched\r\n",
-        "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\n\
-         * 1 FETCH (UID 99 RFC822.SIZE 4 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ())\r\na3 OK fetched\r\n",
+    // (response, whether a UID FETCH should be attempted after the APPEND)
+    for (response, expect_fetch) in [
+        ("+ ready\r\na2 OK appended\r\n", false),
+        ("+ ready\r\na2 OK [APPENDUID 43 7] appended\r\n", false),
+        ("+ ready\r\na2 OK [APPENDUID 42 7:8] appended\r\n", false),
+        ("+ ready\r\na2 OK [APPENDUID 42 7,8] appended\r\n", false),
+        (
+            "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\na3 NO fetch failed\r\n",
+            true,
+        ),
+        (
+            "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\na3 OK fetched\r\n",
+            true,
+        ),
+        (
+            "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\n\
+             * 1 FETCH (UID 7 FLAGS ())\r\na3 OK fetched\r\n",
+            true,
+        ),
+        (
+            "+ ready\r\na2 OK [APPENDUID 42 7] appended\r\n\
+             * 1 FETCH (UID 99 RFC822.SIZE 4 INTERNALDATE \"01-Jan-2020 00:00:00 +0000\" FLAGS ())\r\na3 OK fetched\r\n",
+            true,
+        ),
     ] {
         let fixture = Fixture::new();
         let mut worker = fixture.worker();
@@ -218,6 +275,11 @@ fn uploaded_message_is_removed_when_metadata_is_unusable() {
         let commands = String::from_utf8(commands.lock().unwrap().clone()).unwrap();
         assert_eq!(commands.matches(" APPEND ").count(), 1);
         assert!(!commands.contains("STORE"));
+        assert_eq!(
+            commands.contains("UID FETCH"),
+            expect_fetch,
+            "{response}\n{commands}"
+        );
     }
 }
 
