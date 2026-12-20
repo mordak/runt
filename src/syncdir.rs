@@ -7,9 +7,9 @@ use crate::imapw::{FetchResult, Imap, UidResult};
 use crate::maildirw::Maildir;
 use chrono::prelude::*;
 use imap::types::{Fetch, Fetches, Mailbox, Uid, UnsolicitedResponse};
-use notify_debouncer_full::notify::RecursiveMode;
 use notify_debouncer_full::notify::event::{Event, EventKind, ModifyKind};
-use notify_debouncer_full::{DebounceEventResult, new_debouncer};
+use notify_debouncer_full::notify::{self, Config, PollWatcher, RecursiveMode};
+use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -50,6 +50,79 @@ fn is_maildir_change(event: &Event, root: &Path) -> bool {
         EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_)) => false,
         _ => event.paths.iter().any(|p| relevant(p)),
     }
+}
+
+/// How long the Maildir watcher waits for changes to settle before
+/// reporting them, and how often the polling watcher scans the Maildir.
+const MAILDIR_WATCH_DELAY: Duration = Duration::from_secs(10);
+
+/// Start watching the Maildir at `root` with the platform's native watcher,
+/// reporting debounced events to `tx`. The watch lasts until the returned
+/// value is dropped.
+#[cfg(not(any(
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn watch_maildir(
+    root: &Path,
+    delay: Duration,
+    tx: Sender<DebounceEventResult>,
+) -> notify::Result<Debouncer<notify::RecommendedWatcher, notify_debouncer_full::RecommendedCache>>
+{
+    let mut watcher = notify_debouncer_full::new_debouncer(delay, None, tx)?;
+    watcher.watch(root, RecursiveMode::Recursive)?;
+    Ok(watcher)
+}
+
+/// Start watching the Maildir at `root` by polling, reporting debounced
+/// events to `tx`. The watch lasts until the returned value is dropped.
+///
+/// notify's native backend on the BSDs is kqueue, which holds an open file
+/// descriptor for every watched file. That runs out of descriptors on any
+/// sizable Maildir ("Too many open files"), so poll there instead.
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn watch_maildir(
+    root: &Path,
+    delay: Duration,
+    tx: Sender<DebounceEventResult>,
+) -> notify::Result<Debouncer<PollWatcher, NoCache>> {
+    poll_maildir(root, delay, tx)
+}
+
+/// Watch the Maildir at `root` by scanning its new/ and cur/ directories
+/// every `delay`. This holds no file descriptors open between scans.
+///
+/// Only new/ and cur/ are scanned: messages are only ever added, renamed or
+/// removed there, and every such change alters the directory listing, which
+/// the poller compares between scans. tmp/ and nested mailboxes are skipped,
+/// as is_maildir_change() would ignore them anyway.
+#[cfg_attr(
+    not(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )),
+    allow(dead_code)
+)]
+fn poll_maildir(
+    root: &Path,
+    delay: Duration,
+    tx: Sender<DebounceEventResult>,
+) -> notify::Result<Debouncer<PollWatcher, NoCache>> {
+    let config = Config::default().with_poll_interval(delay);
+    let mut watcher = new_debouncer_opt(delay, None, tx, NoCache::new(), config)?;
+    for dir in ["new", "cur"] {
+        watcher.watch(root.join(dir), RecursiveMode::NonRecursive)?;
+    }
+    Ok(watcher)
 }
 
 /// A struct representing a single mailbox to synchronize
@@ -139,25 +212,20 @@ impl SyncDir {
         let path = fs::canonicalize(&path).unwrap_or(path);
         let handle = spawn(move || {
             let (tx, rx) = channel::<DebounceEventResult>();
-            let mut watcher = match new_debouncer(Duration::from_secs(10), None, tx) {
+            // Held for as long as we want events.
+            let _watcher = match watch_maildir(&path, MAILDIR_WATCH_DELAY, tx) {
                 Ok(w) => w,
                 Err(e) => {
                     sender
-                        .send(SyncMessage::MaildirError(format!("Cannot watch: {}", e)))
+                        .send(SyncMessage::MaildirError(format!(
+                            "Cannot watch {}: {}",
+                            path.display(),
+                            e
+                        )))
                         .ok();
                     return;
                 }
             };
-            if let Err(e) = watcher.watch(&path, RecursiveMode::Recursive) {
-                sender
-                    .send(SyncMessage::MaildirError(format!(
-                        "Cannot watch {}: {}",
-                        path.display(),
-                        e
-                    )))
-                    .ok();
-                return;
-            }
             loop {
                 match rx.recv() {
                     Ok(Err(errors)) => {
@@ -719,6 +787,7 @@ mod tests {
     use notify_debouncer_full::notify::event::{
         AccessKind, AccessMode, CreateKind, DataChange, Flag, MetadataKind, RemoveKind, RenameMode,
     };
+    use std::any::Any;
     use std::path::PathBuf;
 
     fn ev(kind: EventKind, paths: &[PathBuf]) -> Event {
@@ -799,14 +868,29 @@ mod tests {
     /// watcher produces events that we recognize as changes.
     #[test]
     fn maildir_watcher_sees_delivery() {
-        let dir = std::env::temp_dir().join(format!("runt-test-{}", std::process::id()));
+        check_watcher_sees_delivery("native", |root, delay, tx| {
+            watch_maildir(root, delay, tx).map(|w| Box::new(w) as Box<dyn Any>)
+        });
+    }
+
+    /// As above, for the polling watcher used on the BSDs.
+    #[test]
+    fn maildir_poll_watcher_sees_delivery() {
+        check_watcher_sees_delivery("poll", |root, delay, tx| {
+            poll_maildir(root, delay, tx).map(|w| Box::new(w) as Box<dyn Any>)
+        });
+    }
+
+    type WatchFn = fn(&Path, Duration, Sender<DebounceEventResult>) -> notify::Result<Box<dyn Any>>;
+
+    fn check_watcher_sees_delivery(name: &str, watch: WatchFn) {
+        let dir = std::env::temp_dir().join(format!("runt-test-{}-{}", std::process::id(), name));
         let md = maildir::Maildir::from(dir.join("INBOX"));
         md.create_dirs().unwrap();
         let root = fs::canonicalize(md.path()).unwrap();
 
         let (tx, rx) = channel::<DebounceEventResult>();
-        let mut w = new_debouncer(Duration::from_millis(100), None, tx).unwrap();
-        w.watch(&root, RecursiveMode::Recursive).unwrap();
+        let w = watch(&root, Duration::from_millis(100), tx).unwrap();
 
         let saw_change = |what: &str| loop {
             match rx.recv_timeout(Duration::from_secs(5)) {
